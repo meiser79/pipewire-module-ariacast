@@ -80,6 +80,12 @@ UDP port 12888 at startup (5 attempts, 3 s apart) and connects to the first
 server that responds.  This happens in a background thread and never blocks
 the PipeWire daemon.
 
+Discovery runs again whenever an interface gets a new IPv4 address, e.g.
+when you come home and the laptop joins the Wi-Fi, without waiting for audio
+to be routed to the sink. A connect that is waiting to retry is retried
+straight away then. Without any network (e.g. at startup before the Wi-Fi is up),
+discovery gives up after the first attempt and waits for that change.
+
 The sink is created once this initial discovery has finished (immediately
 after the first response, or after the last attempt if no server answers),
 so that its `node.name` is derived from the discovered device from the
@@ -106,7 +112,11 @@ in audio-device lists.
 If a later re-discovery finds a server with a different name, only the
 description/nick are updated. `node.name` stays fixed while the sink exists,
 because session managers such as WirePlumber store default-sink and routing
-choices by `node.name`.
+choices by `node.name`. The one exception is a sink created while no server
+answered (e.g. PipeWire started before the network was up, or away from
+home): it starts as `AriaCast` / `AriaCast Sink` and is registered once more
+under the server's name as soon as a server is found, so the routing stored
+for that name applies again.
 
 `ariacast.sink.name` and `ariacast.sink.description` are optional manual
 overrides. They can be configured independently; a configured value is kept
@@ -182,6 +192,19 @@ context.modules = [
 ```
 
 ## Logging & debugging
+
+PipeWire logs only warnings and errors by default, so the module's info
+messages (discovery, network changes, connects) do not show up in the
+journal. `ariacast.log.level` gives the module a level of its own, without
+changing PipeWire's:
+
+```
+args = {
+  "ariacast.log.level" = "info"   # none|error|warn|info|debug|trace or 0-5
+}
+```
+
+The level applies to every instance of the module.
 
 ```bash
 # Debug log for this module only

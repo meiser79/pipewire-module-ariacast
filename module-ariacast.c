@@ -30,6 +30,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -42,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -66,6 +69,7 @@ PW_LOG_TOPIC_STATIC(mod_topic, "mod." MODULE_NAME);
 #define KEY_DESC      "ariacast.sink.description"
 #define KEY_DISCOVERY "ariacast.discovery.enabled"
 #define KEY_KEEPALIVE "ariacast.pause.keepalive"   /* seconds, 0 = off */
+#define KEY_LOG_LEVEL "ariacast.log.level"         /* 0-5 or error..trace */
 
 /* ── Protocol constants ─────────────────────────────────────────── */
 #define AC_RATE         48000
@@ -80,6 +84,8 @@ PW_LOG_TOPIC_STATIC(mod_topic, "mod." MODULE_NAME);
 #define AC_BO_MAX       5           /* cap at 2^5 = 32 s            */
 #define AC_IDLE_MS      3000        /* disconnect after 3 s silence */
 #define AC_REDISCOVER_EVERY 3       /* re-discover every N failed reconnects */
+#define AC_NET_SETTLE_MS 2000       /* wait for a network change to settle */
+#define NET_ADDR_MAX     32         /* IPv4 addresses tracked by thr_net */
 #define AC_PAUSE_KEEPALIVE_S 600    /* stay connected while paused  */
 #define AC_META_EVERY_MS 10000      /* metadata refresh interval    */
 #define AC_META_PLAYING_MS 1000     /* ... while playing (position) */
@@ -232,6 +238,18 @@ static bool parse_port(const char *s, uint16_t *out) {
 }
 
 /* "host:port", with brackets around IPv6 literals. */
+/* "0".."5" or none/error/warn/info/debug/trace, as in PIPEWIRE_DEBUG */
+static bool parse_log_level(const char *s, enum spa_log_level *out) {
+    static const char *const names[] = { "none", "error", "warn", "info", "debug", "trace" };
+    for (int i = 0; i < (int)SPA_N_ELEMENTS(names); i++) {
+        if (strcasecmp(s, names[i]) == 0 || (s[0] == '0' + i && s[1] == 0)) {
+            *out = (enum spa_log_level)i;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void fmt_hostport(char *out, size_t sz, const char *host, uint16_t port) {
     if (strchr(host, ':')) snprintf(out, sz, "[%s]:%u", host, port);
     else                   snprintf(out, sz, "%s:%u",   host, port);
@@ -648,8 +666,16 @@ static int discover(ac_srv_t *srv, int wake_r) {
                                 .sin_port=htons(AC_DISC_PORT),
                                 .sin_addr.s_addr=INADDR_BROADCAST};
         const char *msg="DISCOVER_AUDIOCAST";
-        if (sendto(s,msg,strlen(msg),0,(struct sockaddr*)&dst,sizeof(dst))<0)
-            { pw_log_warn("discovery sendto: %s",strerror(errno)); close(s); goto next; }
+        if (sendto(s,msg,strlen(msg),0,(struct sockaddr*)&dst,sizeof(dst))<0) {
+            int e = errno; close(s);
+            if (e == ENETUNREACH || e == ENETDOWN) {
+                /* No network yet: further attempts fail the same way. thr_net
+                 * starts a new discovery once an address appears.           */
+                pw_log_info("discovery: no network – waiting for a network change");
+                return -1;
+            }
+            pw_log_warn("discovery sendto: %s",strerror(e)); goto next;
+        }
         struct pollfd pf[2] = {{.fd=s,.events=POLLIN},{.fd=wake_r,.events=POLLIN}};
         int pr = poll(pf, 2, 2000);
         if (pf[1].revents & POLLIN) { close(s); return -1; }
@@ -704,7 +730,7 @@ static int stats_connect(const char *host, uint16_t port) {
 /* ═══════════════════════════════════════════════════════════════════
  * Module instance
  * ═══════════════════════════════════════════════════════════════════ */
-#define N_THREADS 7
+#define N_THREADS 8
 
 struct data {
     struct pw_impl_module *module;
@@ -721,11 +747,15 @@ struct data {
     uint32_t pause_keepalive_ms; /* idle limit while the player is paused */
     bool     name_user_set;   /* ariacast.sink.name was configured     */
     bool     desc_user_set;    /* ariacast.sink.description configured  */
-    pthread_mutex_t name_lock; /* guards sink_name/sink_desc            */
+    bool     name_from_server; /* sink_name follows a discovered server */
+    pthread_mutex_t name_lock; /* guards sink_name/sink_desc/name_from_server */
 
     /* PipeWire (main loop only) */
     struct pw_stream   *stream;
     struct spa_hook     stream_hook;
+    bool                stream_fallback_name; /* created before any server
+                                               * was found, so its node.name
+                                               * is the default one        */
     struct pw_core     *core;
     struct spa_hook     core_proxy_hook;
     bool                core_gone; /* set by core_proxy_destroy() before
@@ -742,6 +772,10 @@ struct data {
 
     /* Wakeup pipe – written once at shutdown, see isleep_ms() */
     int  wake_r, wake_w;
+
+    /* eventfd written by thr_net when an IPv4 address appeared; read
+     * (and so reset) by thr_connmgr, see net_take().                 */
+    int  net_fd;
 
     /* Connection state.
      * want_connect is driven by ACTUAL AUDIO ACTIVITY (on_process),
@@ -1372,9 +1406,11 @@ static void *thr_mpris_fn(void *arg) {
  *
  * thr_connmgr:
  *   - runs discovery once at startup, then has the sink created
- *   - sleeps until want_connect becomes true
+ *   - sleeps until want_connect becomes true; a network change
+ *     reported by thr_net runs discovery again in the meantime
  *   - connects with exponential backoff (re-running discovery every
- *     AC_REDISCOVER_EVERY failed attempts, if discovery is enabled)
+ *     AC_REDISCOVER_EVERY failed attempts, if discovery is enabled);
+ *     a network change ends the wait and restarts the backoff
  *   - while connected, periodically checks both want_connect and the
  *     health of the /audio socket; on socket loss it reconnects with
  *     backoff as long as want_connect stays true
@@ -1449,6 +1485,7 @@ static void apply_server_name(struct data *d, const char *server_name) {
 
     bool changed = false;
     pthread_mutex_lock(&d->name_lock);
+    if (!d->name_user_set) d->name_from_server = true;
     if (!d->name_user_set && strcmp(d->sink_name, name) != 0) {
         snprintf(d->sink_name, sizeof(d->sink_name), "%s", name);
         changed = true;
@@ -1636,8 +1673,128 @@ static void *thr_meta_fn(void *arg) {
     return NULL;
 }
 
+/* ── Network watch thread ─────────────────────────────────────────
+ * Coming home, or the network coming up only after PipeWire started,
+ * gives an interface a new IPv4 address. thr_net follows the kernel's
+ * address list over rtnetlink and, once a new address has settled for
+ * AC_NET_SETTLE_MS, wakes thr_connmgr through net_fd: that searches
+ * for the server again and retries a pending connect at once.
+ * Lifetime refreshes of a known address (DHCP renewals) are ignored. */
+typedef struct { int ifindex; uint32_t addr; } net_addr_t;
+
+static int net_open(void) {
+    int fd = socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) return -1;
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR };
+    struct {
+        struct nlmsghdr  nh;
+        struct ifaddrmsg ifa;
+    } req = {
+        .nh  = { .nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
+                 .nlmsg_type  = RTM_GETADDR,
+                 .nlmsg_flags = NLM_F_REQUEST|NLM_F_DUMP,
+                 .nlmsg_seq   = 1 },
+        .ifa = { .ifa_family = AF_INET },
+    };
+    /* the dump fills the list of known addresses without a wakeup */
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+        send(fd, &req, req.nh.nlmsg_len, 0) < 0) {
+        int e = errno; close(fd); errno = e; return -1;
+    }
+    return fd;
+}
+
+/* Applies one RTM_NEWADDR/RTM_DELADDR. Returns true for an address
+ * that was not known before.                                      */
+static bool net_apply(net_addr_t *addrs, int *n, const struct nlmsghdr *nh) {
+    const struct ifaddrmsg *ifa = NLMSG_DATA(nh);
+    if (ifa->ifa_family != AF_INET || ifa->ifa_scope == RT_SCOPE_HOST) return false;
+    uint32_t addr = 0; bool found = false;
+    int len = (int)IFA_PAYLOAD(nh);
+    for (const struct rtattr *a = IFA_RTA(ifa); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        if ((a->rta_type == IFA_LOCAL || (a->rta_type == IFA_ADDRESS && !found)) &&
+            RTA_PAYLOAD(a) >= sizeof(addr)) {
+            memcpy(&addr, RTA_DATA(a), sizeof(addr));
+            found = true;
+        }
+    }
+    if (!found) return false;
+    int i = 0;
+    while (i < *n && !(addrs[i].ifindex == (int)ifa->ifa_index && addrs[i].addr == addr)) i++;
+    if (nh->nlmsg_type == RTM_DELADDR) {
+        if (i < *n) addrs[i] = addrs[--*n];
+        return false;
+    }
+    if (i < *n) return false;
+    if (*n < NET_ADDR_MAX) addrs[(*n)++] = (net_addr_t){ (int)ifa->ifa_index, addr };
+    return true;
+}
+
+static void *thr_net_fn(void *arg) {
+    struct data *d = arg;
+    int fd = net_open();
+    if (fd < 0) {
+        pw_log_warn("network watch unavailable: %s", strerror(errno));
+        return NULL;
+    }
+    net_addr_t addrs[NET_ADDR_MAX]; int n = 0;
+    bool dumping = true, pending = false;
+    uint64_t due = 0;
+    while (is_running(d)) {
+        int to = -1;
+        if (pending) { uint64_t now = now_ms(); to = due > now ? (int)(due - now) : 0; }
+        struct pollfd pf[2] = {{ .fd = fd, .events = POLLIN }, { .fd = d->wake_r, .events = POLLIN }};
+        int pr = poll(pf, 2, to);
+        if (pf[1].revents & POLLIN) break;
+        if (pr < 0 && errno != EINTR) { pw_log_warn("network watch: poll: %s", strerror(errno)); break; }
+        bool added = false;
+        if (pr > 0 && (pf[0].revents & POLLIN)) {
+            char buf[8192] __attribute__((aligned(NLMSG_ALIGNTO)));
+            ssize_t r = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (r < 0) {
+                /* ENOBUFS: notifications were lost, assume a change */
+                if (errno == ENOBUFS) added = true;
+                else if (errno != EINTR && errno != EAGAIN) {
+                    pw_log_warn("network watch: recv: %s", strerror(errno)); break;
+                }
+            }
+            int len = (int)r;
+            for (struct nlmsghdr *nh = (struct nlmsghdr *)buf; r > 0 && NLMSG_OK(nh, len);
+                 nh = NLMSG_NEXT(nh, len)) {
+                if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) dumping = false;
+                else if ((nh->nlmsg_type == RTM_NEWADDR || nh->nlmsg_type == RTM_DELADDR) &&
+                         net_apply(addrs, &n, nh) && !dumping)
+                    added = true;
+            }
+        }
+        if (added) { pending = true; due = now_ms() + AC_NET_SETTLE_MS; continue; }
+        if (pending && now_ms() >= due) {
+            pending = false;
+            pw_log_info("network changed – looking for the AriaCast server again");
+            uint64_t one = 1; ssize_t w = write(d->net_fd, &one, sizeof(one)); (void)w;
+        }
+    }
+    close(fd);
+    return NULL;
+}
+
 /* ── Connection manager thread ────────────────────────────────────── */
 static bool wants(struct data *d) { return atomic_load(&d->want_connect); }
+
+/* Returns true, and resets it, if thr_net reported a network change. */
+static bool net_take(struct data *d) {
+    uint64_t v; return read(d->net_fd, &v, sizeof(v)) == (ssize_t)sizeof(v);
+}
+static bool net_pending(struct data *d) {
+    struct pollfd p = { .fd = d->net_fd, .events = POLLIN };
+    return poll(&p, 1, 0) > 0;
+}
+/* Sleeps up to ms; returns early at shutdown or on a network change,
+ * which is left for net_take().                                      */
+static void isleep_net_ms(struct data *d, long ms) {
+    struct pollfd p[2] = {{ .fd = d->wake_r, .events = POLLIN }, { .fd = d->net_fd, .events = POLLIN }};
+    poll(p, 2, (int)ms);
+}
 
 static void *thr_connmgr_fn(void *arg) {
     struct data *d = arg;
@@ -1653,10 +1810,12 @@ static void *thr_connmgr_fn(void *arg) {
     while (is_running(d)) {
         /* ── Wait until audio activity requests a connection ─────── */
         pthread_mutex_lock(&d->state_lock);
-        while (is_running(d) && !wants(d))
+        while (is_running(d) && !wants(d) && !net_pending(d))
             cond_wait_ms(&d->state_cond, &d->state_lock, 250);
         pthread_mutex_unlock(&d->state_lock);
         if (!is_running(d)) break;
+        /* A new network: find the server now, not at the next connect */
+        if (net_take(d)) { redo_discovery(d); continue; }
 
         /* ── Connect with exponential backoff ─────────────────────
          * Re-check want_connect between attempts so a brief audio
@@ -1665,6 +1824,12 @@ static void *thr_connmgr_fn(void *arg) {
         int attempt = 0;
         bool connected = false;
         while (is_running(d) && wants(d)) {
+            if (net_take(d)) {
+                /* the server may be reachable now: search and retry at once */
+                attempt = 0;
+                redo_discovery(d);
+                if (!is_running(d) || !wants(d)) break;
+            }
             connected = do_connect(d);
             if (connected) break;
 
@@ -1676,7 +1841,7 @@ static void *thr_connmgr_fn(void *arg) {
             int steps = attempt < AC_BO_MAX ? attempt : AC_BO_MAX;
             long ms = AC_BO_INIT_MS * (1L << steps);
             pw_log_info("reconnect attempt %d – waiting %ld ms", attempt, ms);
-            isleep_ms(d->wake_r, ms);
+            isleep_net_ms(d, ms);
         }
         if (!connected) continue; /* stopping, or want_connect went false */
 
@@ -1777,6 +1942,15 @@ static void on_process(void *arg){
     pw_stream_queue_buffer(d->stream,b);
 }
 
+/* Drops the connection request, e.g. when the stream leaves the graph. */
+static void stop_wanting(struct data *d) {
+    atomic_store(&d->want_connect, false);
+    atomic_store(&d->last_audio_ms, 0);
+    pthread_mutex_lock(&d->state_lock);
+    pthread_cond_broadcast(&d->state_cond);
+    pthread_mutex_unlock(&d->state_lock);
+}
+
 static void on_state_changed(void *arg,
     enum pw_stream_state old, enum pw_stream_state state, const char *err)
 {
@@ -1790,13 +1964,8 @@ static void on_state_changed(void *arg,
      * transitions while linked are NOT used to gate the connection –
      * that is driven purely by audio activity in on_process().      */
     if (state==PW_STREAM_STATE_UNCONNECTED ||
-        state==PW_STREAM_STATE_ERROR) {
-        atomic_store(&d->want_connect, false);
-        atomic_store(&d->last_audio_ms, 0);
-        pthread_mutex_lock(&d->state_lock);
-        pthread_cond_broadcast(&d->state_cond);
-        pthread_mutex_unlock(&d->state_lock);
-    }
+        state==PW_STREAM_STATE_ERROR)
+        stop_wanting(d);
 }
 
 static const struct pw_stream_events stream_evts={
@@ -1812,6 +1981,7 @@ static int create_stream(struct data *d) {
     pthread_mutex_lock(&d->name_lock);
     snprintf(name, sizeof(name), "%s", d->sink_name);
     snprintf(desc, sizeof(desc), "%s", d->sink_desc);
+    bool fallback = d->discovery && !d->name_user_set && !d->name_from_server;
     pthread_mutex_unlock(&d->name_lock);
     slugify(name, node, sizeof(node));
     if (!node[0]) snprintf(node, sizeof(node), "ariacast-sink");
@@ -1849,26 +2019,37 @@ static int create_stream(struct data *d) {
         d->stream = NULL;
         return res;
     }
+    d->stream_fallback_name = fallback;
     pw_log_info("sink registered: node=\"%s\" description=\"%s\" (idle until selected)", node, desc);
     return 0;
 }
 
 /* Main loop: creates the stream on first signal, afterwards applies a
  * changed description. node.name is deliberately left unchanged once
- * the node exists – session managers key routing and default-sink
- * state on it.                                                       */
+ * it follows a server – session managers key routing and default-sink
+ * state on it. A sink created with the default name because no server
+ * answered at startup is registered once more under the name of the
+ * first server found, so the routing stored for that name applies.  */
 static void on_sink_event(void *data, uint64_t count) {
     struct data *d = data;
     (void)count;
     if (d->core_gone) return;
+    char desc[256];
+    pthread_mutex_lock(&d->name_lock);
+    snprintf(desc, sizeof(desc), "%s", d->sink_desc);
+    bool rename = d->stream && d->stream_fallback_name && d->name_from_server;
+    pthread_mutex_unlock(&d->name_lock);
+    if (rename) {
+        pw_log_info("server found – registering the sink again under its name");
+        spa_hook_remove(&d->stream_hook);
+        pw_stream_destroy(d->stream);
+        d->stream = NULL;
+        stop_wanting(d);
+    }
     if (!d->stream) {
         if (create_stream(d) < 0) pw_log_error("could not create the AriaCast sink");
         return;
     }
-    char desc[256];
-    pthread_mutex_lock(&d->name_lock);
-    snprintf(desc, sizeof(desc), "%s", d->sink_desc);
-    pthread_mutex_unlock(&d->name_lock);
     struct spa_dict_item items[] = {
         SPA_DICT_ITEM_INIT(PW_KEY_NODE_NICK,        desc),
         SPA_DICT_ITEM_INIT(PW_KEY_NODE_DESCRIPTION, desc),
@@ -1948,6 +2129,7 @@ static void teardown(struct data *d) {
 
     close(d->wake_r); close(d->wake_w);
     if (d->cmd_fd >= 0) close(d->cmd_fd);
+    if (d->net_fd >= 0) close(d->net_fd);
     pthread_mutex_destroy(&d->cmd_lock);
     ring_destroy(&d->ring);
     conn_destroy(&d->audio_conn);
@@ -1986,6 +2168,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     d->module  = module;
     d->context = pw_impl_module_get_context(module);
     d->loop    = pw_context_get_main_loop(d->context);
+    d->net_fd  = -1;
     atomic_init(&d->running, true);
     atomic_init(&d->connected, false);
     atomic_init(&d->want_connect, false);
@@ -2033,6 +2216,17 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
             else
                 d->pause_keepalive_ms=(uint32_t)s*1000;
         }
+        if((v=pw_properties_get(props,KEY_LOG_LEVEL))) {
+            enum spa_log_level lvl;
+            if (!parse_log_level(v, &lvl))
+                pw_log_warn("invalid %s \"%s\" – keeping PipeWire's log level", KEY_LOG_LEVEL, v);
+            else {
+                /* The topic's own level, as PIPEWIRE_DEBUG=mod.<name>:<level> sets it;
+                 * the topic is shared by all instances of this module. */
+                mod_topic->level = lvl;
+                mod_topic->has_custom_level = true;
+            }
+        }
         pw_properties_free(props);
     }
 
@@ -2047,6 +2241,8 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     int res;
     d->cmd_fd = eventfd(0, EFD_CLOEXEC|EFD_NONBLOCK);
     if (d->cmd_fd < 0) { res=-errno; pw_log_error("eventfd failed: %s", spa_strerror(res)); goto fail; }
+    d->net_fd = eventfd(0, EFD_CLOEXEC|EFD_NONBLOCK);
+    if (d->net_fd < 0) { res=-errno; pw_log_error("eventfd failed: %s", spa_strerror(res)); goto fail; }
 
     d->sink_event = pw_loop_add_event(d->loop, on_sink_event, d);
     if (!d->sink_event) { res=-errno; pw_log_error("pw_loop_add_event failed: %s", spa_strerror(res)); goto fail; }
@@ -2065,7 +2261,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
      * running that could outlive the module.                        */
     void *(*fns[N_THREADS])(void*) = {
         thr_audio_fn, thr_ctrl_fn, thr_stats_fn, thr_meta_fn,
-        thr_mpris_fn, thr_watchdog_fn, thr_connmgr_fn,
+        thr_mpris_fn, thr_watchdog_fn, thr_connmgr_fn, thr_net_fn,
     };
     for (int i = 0; i < N_THREADS; i++) {
         int e = pthread_create(&d->threads[d->n_threads], NULL, fns[i], d);
